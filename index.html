@@ -799,8 +799,6 @@ document.getElementById('mainTabs').addEventListener('click', (e)=>{
       document.getElementById('adminGate').style.display='none';
       document.getElementById('adminContent').style.display='block';
       loadBanks();
-      document.getElementById('adminGate').style.display='block';
-      document.getElementById('adminContent').style.display='none';
     }
   }
 });
@@ -815,6 +813,7 @@ document.getElementById('adminUnlockBtn').addEventListener('click', ()=>{
     document.getElementById('adminPassInput').value='';
     notice.innerHTML='';
     loadBanks();
+  }else{
     notice.innerHTML = '<div class="notice err">ખોટો પાસવર્ડ.</div>';
   }
 });
@@ -1299,29 +1298,6 @@ async function addQuestionsToBank(bankId, questions){
   banks[bankId].questionCount = (banks[bankId].questionCount||0) + questions.length;
 }
 
-function parseBulkQuestions(text){
-  const blocks = text.split(/\n\s*\n/).map(b=>b.trim()).filter(Boolean);
-  const questions = []; const errors = []; const failedRaw = [];
-  blocks.forEach((block, bi)=>{
-    const lines = block.split('\n').map(l=>l.trim()).filter(Boolean);
-    let qText=null, opts=[], ansLetter=null, marks=1;
-    lines.forEach(line=>{
-      let m;
-      if(m = line.match(/^Q[):.]?\s*(.+)$/i)) qText = m[1];
-      else if(m = line.match(/^([A-D])[):.]\s*(.+)$/i)) opts[m[1].toUpperCase().charCodeAt(0)-65] = m[2];
-      else if(m = line.match(/^Ans(?:wer)?\s*[:.]?\s*([A-D])/i)) ansLetter = m[1].toUpperCase();
-      else if(m = line.match(/^Marks?\s*[:.]?\s*(\d+)/i)) marks = parseInt(m[1],10);
-    });
-    if(!qText || opts.filter(Boolean).length<2 || !ansLetter){
-      errors.push(`બ્લોક ${bi+1}: અધૂરો અથવા ખોટા ફોર્મેટમાં પ્રશ્ન — છોડી દેવાયો.`);
-      failedRaw.push(block);
-      return;
-    }
-    questions.push({ id: uid(), text: qText, options: opts.map(o=>o||''), correct: ansLetter.charCodeAt(0)-65, marks: marks||1 });
-  });
-  return {questions, errors, failedRaw};
-}
-
 document.getElementById('clearBulkBtn').addEventListener('click', ()=>{
   document.getElementById('bulkInput').value=''; document.getElementById('parseAddNotice').innerHTML='';
 });
@@ -1342,108 +1318,328 @@ document.getElementById('parseAddBtn').addEventListener('click', async ()=>{
   renderBankChips(); renderGenBankList(); renderBankPreview();
 });
 
-// ---------- file import: extraction (reused from earlier tool) ----------
+// ================= પ્રશ્ન પાર્સર (PDF / DOCX / TXT / MD / પેસ્ટ — બધા માટે એક જ) =================
+const GUJ_DIGITS = '૦૧૨૩૪૫૬૭૮૯';
+const toNum = s => parseInt(String(s).replace(/[૦-૯]/g, d=>GUJ_DIGITS.indexOf(d)), 10);
+
+// વિકલ્પના લેબલ: A-D, 1-4, ૧-૪, અ બ ક ડ, એ બી સી ડી
+const OPT_FAMILIES = [['A','B','C','D'], ['1','2','3','4'], ['૧','૨','૩','૪'], ['અ','બ','ક','ડ'], ['એ','બી','સી','ડી']];
+const KEY = '(બી|સી|ડી|એ|અ|બ|ક|ડ|[A-Da-d]|[1-4]|[૧-૪])';
+const END = '(?![\\p{L}\\p{M}\\p{N}])';
+
+function optKey(k){
+  const u = k.toUpperCase();
+  for(let f=0; f<OPT_FAMILIES.length; f++){
+    const i = OPT_FAMILIES[f].indexOf(u);
+    if(i>=0) return {fam:f, idx:i};
+  }
+  return null;
+}
+
+const OPT_RE = new RegExp('^(?:[\\(\\[]\\s*'+KEY+'\\s*[\\)\\]]|'+KEY+'\\s*[\\)\\.\\]:])\\s*(.*)$', 'u');
+const ANS_WORD = '(?:Correct\\s*(?:Answer|Option|Ans)|Answer|Ans|સાચો\\s*(?:જવાબ|ઉત્તર|વિકલ્પ)|જવાબ|ઉત્તર|सही\\s*(?:उत्तर|जवाब)|उत्तर)';
+const ANS_LINE = new RegExp('^[^\\p{L}\\p{N}]*'+ANS_WORD+'\\s*[:\\-–—=.)]+\\s*(.+)$', 'iu');
+const ANS_KEYONLY = new RegExp('^[\\(\\[]?\\s*'+KEY+END, 'u');
+// વિકલ્પવાળી જ લાઈનમાં જવાબ લખ્યો હોય તો અલગ લાઈન કરવા
+const ANS_INLINE = new RegExp('(?<!સાચો|सही|Correct)\\s+(?=[\\(\\[]?'+ANS_WORD+'\\s*[:\\-–—=]+\\s*[\\(\\[]?'+KEY+END+')', 'giu');
+const EXPL_LINE = /^[^\p{L}\p{N}]*(?:explanation|solution|hint|સમજૂતી|સમજુતી|સ્પષ્ટતા|કારણ\s*:|व्याख्या)/iu;
+const HEADING_LINE = /^(?:(?:પ્રકરણ|એકમ|વિભાગ|ભાગ|chapter|unit|section|part|batch)\s*[-–:.]?\s*[\d૦-૯]+.*|=+|-{3,}|\*{3,}|_{3,})$/iu;
+const KEY_HEADING = /(answer\s*[- ]?key|answers\s*:?$|ઉત્તર\s*(?:કી|વહી|સૂચિ|ચાવી)|જવાબ\s*(?:કી|વહી|પત્રક|સૂચિ|ચાવી)|જવાબો\s*:?$|उत्तर\s*(?:कुंजी|माला))/iu;
+const KEY_PAIR = new RegExp('(?:Q\\.?\\s*|પ્ર\\.?\\s*)?([\\d૦-૯]{1,4})\\s*[\\.\\-–—:\\)=→]+\\s*[\\(\\[]?\\s*'+KEY+'\\s*[\\)\\]]?'+END, 'gu');
+const Q_PREFIXED = /^(?:(?:Question|Que|Q)(?![a-z])|પ્રશ્ન(?![\p{L}\p{M}])|પ્ર\.|प्रश्न(?![\p{L}\p{M}]))\s*[.\-:]?\s*([\d૦-૯]*)\s*[\.\):\-–]*\s*/iu;
+const Q_NUMBERED = /^([\d૦-૯]{1,4})\s*[\.\)](?![\d૦-૯])\s*/u;
+const MARK_RE = /\s*(?:✓|✔️?|✅|\*)\s*$/u;
+
+// એક જ લાઈનમાં લખેલા "A) .. B) .. C) .. D) .." ને અલગ લાઈનમાં તોડો
+function splitInlineOptions(line){
+  const re = new RegExp('(^|\\s)(\\(\\s*'+KEY+'\\s*\\)|'+KEY+'[\\)\\.])(?=\\s|[^\\d૦-૯\\s])', 'gu');
+  const found = [];
+  for(const m of line.matchAll(re)){
+    const k = optKey(m[3]||m[4]);
+    if(k) found.push({pos: m.index + m[1].length, ...k});
+  }
+  const cuts = [];
+  for(let i=0;i<found.length;i++){
+    let seq = [found[i]];
+    for(let j=i+1;j<found.length && seq.length<4;j++){
+      if(found[j].fam===seq[0].fam && found[j].idx===seq[seq.length-1].idx+1) seq.push(found[j]);
+    }
+    if(seq.length>=2){ seq.forEach(s=>cuts.push(s.pos)); break; }
+  }
+  if(!cuts.length) return [line];
+  const pos = [0, ...cuts, line.length];
+  const out = [];
+  for(let i=0;i<pos.length-1;i++){ const s = line.slice(pos[i],pos[i+1]).trim(); if(s) out.push(s); }
+  return out;
+}
+
+// ટેબલની લાઈનો (Word અને Markdown બંને) ને સાદી લાઈનોમાં ફેરવો
+function tableToLines(rows){
+  if(!rows.length) return [];
+  const head = rows[0].map(c=>c.trim().toLowerCase().replace(/^(option|વિકલ્પ)\s*/,'').replace(/[()]/g,''));
+  const cols = ['a','b','c','d'].map(x=>head.indexOf(x));
+  const ansCol = head.findIndex(h=>/^(ans|answer|correct|જવાબ|સાચો|ઉત્તર)/.test(h));
+  if(cols[0]>=0 && cols[1]>=0 && ansCol>=0){
+    const qCol = head.findIndex(h=>/(question|પ્રશ્ન)(?!.*(no|ક્રમ|નં))/.test(h));
+    return rows.slice(1).flatMap((r,i)=>[
+      'Q'+(i+1)+'. '+(r[qCol>=0?qCol:1]||''),
+      ...cols.map((c,k)=> c>=0 ? 'ABCD'[k]+') '+(r[c]||'') : null).filter(Boolean),
+      'Ans: '+(r[ansCol]||'')
+    ]);
+  }
+  const out = [];
+  rows.forEach(r=>{
+    const cells = r.map(c=>c.trim()).filter(Boolean);
+    // answer key ટેબલ: | 1 | B | 2 | C |
+    const isKey = cells.length>=2 && cells.length%2===0 && cells.every((c,i)=> i%2===0
+      ? /^[\d૦-૯]{1,4}\.?$/.test(c) : new RegExp('^\\(?'+KEY+'\\)?$','u').test(c));
+    if(isKey){
+      const pairs=[];
+      for(let i=0;i<cells.length;i+=2) pairs.push(cells[i].replace('.','')+'-'+cells[i+1]);
+      out.push(pairs.join('  '));
+    }else cells.forEach(c=>out.push(...c.split('\n')));
+  });
+  return out;
+}
+
+function cleanLines(raw){
+  const src = String(raw).normalize('NFC').replace(/\r/g,'').replace(/[\u200B\uFEFF\u00AD]/g,'')
+    .replace(/\u00A0/g,' ').replace(/<br\s*\/?>/gi,'\n').split('\n');
+  const lines = [];
+  let table = [];
+  const flush = ()=>{ if(table.length){ lines.push(...tableToLines(table)); table=[]; } };
+  const strip = s => s.replace(/\*\*|__|`/g,'').replace(/\\([().\[\]\-*_#])/g,'$1');
+  src.forEach(l=>{
+    let s = strip(l.trim());
+    if(/^\|.*\|$/.test(s)){
+      if(!/^[\|\s:\-]+$/.test(s)) table.push(s.slice(1,-1).split('|'));
+      return;
+    }
+    flush();
+    s = s.replace(/^(?:#{1,6}|>)\s*/,'').replace(/^[\-\*\+•●○▪◦]\s+(?:\[[ xX]?\]\s*)?/,'').trim();
+    if(s) lines.push(s);
+  });
+  flush();
+  return lines.flatMap(l=>l.replace(/[ \t]+/g,' ').replace(ANS_INLINE,'\n').split('\n'))
+    .flatMap(l=>splitInlineOptions(l.trim())).filter(Boolean);
+}
+
+function parseQuestionText(raw){
+  const lines = cleanLines(raw);
+  const questions = [], failedRaw = [];
+  let pre = [];       // પ્રશ્નનું લખાણ (વિકલ્પો પહેલાની લાઈનો)
+  let cur = null;     // ચાલુ પ્રશ્ન
+  let pending = [];   // જવાબ વગરના પ્રશ્નો — છેલ્લે આવતી answer key માટે
+  let keyMap = null;  // ચાલુ answer key વિભાગ
+
+  const blockText = q => [q.question, ...q.options.map((o,i)=>'ABCD'[i]+') '+o)].join('\n');
+
+  function accept(q){
+    questions.push({ id: uid(), text: q.question, options: [...q.options,'','','',''].slice(0,4), correct: q.correct, marks: q.marks });
+  }
+  function closeCur(){
+    if(!cur) return;
+    if(cur.options.length<2 || !cur.question) failedRaw.push(blockText(cur));
+    else if(cur.correct!==null && cur.correct<cur.options.length) accept(cur);
+    else pending.push(cur);
+    cur = null;
+  }
+  function applyKey(){
+    if(!keyMap) return;
+    const byOrder = keyMap.size===pending.length && pending.some(q=>q.num===null || !keyMap.has(q.num));
+    const vals = [...keyMap.values()];
+    pending = pending.filter((q,i)=>{
+      const c = byOrder ? vals[i] : keyMap.get(q.num);
+      if(c===undefined || c>=q.options.length) return true;
+      q.correct = c; accept(q); return false;
+    });
+    pending.forEach(q=>failedRaw.push('(answer key માં જવાબ નથી)\n'+blockText(q)));
+    pending = []; keyMap = null;
+  }
+  function pairsOf(line){
+    const found = [...line.matchAll(KEY_PAIR)];
+    const rest = line.replace(KEY_PAIR,'').replace(/[\s,;|\/]+/g,'');
+    return (found.length && !rest) ? found : null;
+  }
+  function makeQuestion(){
+    let list = pre.filter(l=>!EXPL_LINE.test(l) && !HEADING_LINE.test(l));
+    let start = -1;
+    for(let i=list.length-1;i>=0;i--){ if(Q_PREFIXED.test(list[i])){ start=i; break; } }
+    if(start<0 && !(list.length && Q_NUMBERED.test(list[0]))){
+      for(let i=list.length-1;i>=0;i--){ if(Q_NUMBERED.test(list[i])){ start=i; break; } }
+    }
+    if(start>0) list = list.slice(start);
+    let num = null;
+    if(list.length){
+      const m = list[0].match(Q_PREFIXED) || list[0].match(Q_NUMBERED);
+      if(m){ if(m[1]) num = toNum(m[1]); list = [list[0].slice(m[0].length), ...list.slice(1)]; }
+    }
+    pre = [];
+    return { question: list.join(' ').trim(), num, options: [], correct: null, marks: 1, fam: -1 };
+  }
+  function addOption(text){
+    if(MARK_RE.test(text)){ text = text.replace(MARK_RE,''); cur.correct = cur.options.length; }
+    cur.options.push(text.trim());
+  }
+
+  lines.forEach(line=>{
+    // ---- answer key વિભાગ ----
+    const isHeading = line.length<60 && KEY_HEADING.test(line) && !ANS_KEYONLY.test((line.match(ANS_LINE)||[])[1]||'');
+    const pairs = pairsOf(line);
+    if(isHeading || (pairs && (keyMap || pairs.length>=3))){
+      closeCur(); pre = [];
+      if(!keyMap) keyMap = new Map();
+      (pairs||[]).forEach(p=>keyMap.set(toNum(p[1]), optKey(p[2]).idx));
+      return;
+    }
+    if(keyMap && keyMap.size) applyKey(); else keyMap = null;
+
+    // ---- જવાબની લાઈન ----
+    const ans = line.match(ANS_LINE);
+    if(ans && cur && cur.options.length>=2){
+      const val = ans[1].trim();
+      const k = val.match(ANS_KEYONLY);
+      const byText = cur.options.findIndex(o=>o.toLowerCase()===val.toLowerCase());
+      if(byText>=0) cur.correct = byText;
+      else if(k) cur.correct = optKey(k[1]).idx;
+      return;
+    }
+    // જવાબ છે પણ વિકલ્પ ઓળખાયા નહીં — ચૂપચાપ છોડવાને બદલે બતાવો
+    if(ans && !cur && pre.length){ failedRaw.push('(વિકલ્પો ઓળખાયા નહીં)\n'+pre.slice(-6).join('\n')+'\n'+line); pre = []; return; }
+    const mk = line.match(/^Marks?\s*[:.\-]?\s*(\d+)$/i) || line.match(/^ગુણ\s*[:\-]\s*(\d+)$/);
+    if(mk){ if(cur) cur.marks = parseInt(mk[1],10)||1; return; }
+
+    // ---- વિકલ્પ ----
+    const om = line.match(OPT_RE);
+    if(om){
+      const k = optKey(om[1]||om[2]);
+      const text = om[3];
+      if(k && cur && k.fam===cur.fam && k.idx===cur.options.length){ addOption(text); return; }
+      if(k && k.idx===0){
+        // નવો વિકલ્પ સમૂહ. "1. પ્રશ્ન?" પછી "1) વિકલ્પ" આવે તો પહેલી લાઈન પ્રશ્ન ગણાય
+        if(cur && cur.options.length===1){ pre = [cur.question, OPT_FAMILIES[cur.fam][0]+') '+cur.options[0]].filter(Boolean); cur=null; }
+        // પ્રશ્નની અંદરના "1. વિધાન 2. વિધાન" પછી A) B) આવે તો તે વિધાનો પ્રશ્નનો જ ભાગ છે
+        if(cur && (cur.fam===1||cur.fam===2) && k.fam!==cur.fam && cur.correct===null){
+          cur.question = [cur.question, ...cur.options.map((o,i)=>(i+1)+'. '+o)].join(' ');
+          cur.options = []; cur.fam = k.fam; addOption(text); return;
+        }
+        closeCur();
+        cur = makeQuestion(); cur.fam = k.fam; addOption(text);
+        return;
+      }
+    }
+
+    // ---- બાકીની લાઈન ----
+    if(cur){
+      const newQ = Q_PREFIXED.test(line) || Q_NUMBERED.test(line);
+      if(!newQ && !EXPL_LINE.test(line) && !HEADING_LINE.test(line) && cur.correct===null && cur.options.length<4){
+        cur.options[cur.options.length-1] += ' '+line; return;
+      }
+      closeCur();
+    }
+    pre.push(line);
+  });
+
+  closeCur();
+  applyKey();
+  pending.forEach(q=>failedRaw.push('(સાચો જવાબ મળ્યો નથી)\n'+blockText(q)));
+  if(!questions.length && !failedRaw.length && lines.length) failedRaw.push(lines.join('\n').slice(0,600));
+  return {questions, failedRaw};
+}
+
+function parseBulkQuestions(text){
+  const {questions, failedRaw} = parseQuestionText(text);
+  return {questions, errors: failedRaw, failedRaw};
+}
+
+// ---------- ફાઈલમાંથી ટેક્સ્ટ કાઢવું ----------
+// Word ના auto-numbering વાળા A B C D અને ટેબલ extractRawText માં ખોવાઈ જાય છે, એટલે HTML વાંચીએ છીએ
+function docxHtmlToText(html){
+  const dom = new DOMParser().parseFromString(html, 'text/html');
+  const out = [];
+  const ownText = el => {
+    const c = el.cloneNode(true);
+    c.querySelectorAll('ol,ul,table').forEach(x=>x.remove());
+    c.querySelectorAll('br').forEach(x=>x.replaceWith('\n'));
+    c.querySelectorAll('p').forEach(x=>x.append('\n'));
+    return c.textContent.trim();
+  };
+  function walk(el){
+    const tag = el.tagName;
+    if(tag==='TABLE'){
+      out.push(...tableToLines(Array.from(el.rows).map(r=>Array.from(r.cells).map(ownText))));
+    }else if(tag==='OL' || tag==='UL'){
+      const items = Array.from(el.children);
+      const autoOpts = items.length===4 && items.every(li=>!li.querySelector('ol,ul') && !OPT_RE.test(ownText(li)));
+      // એક જ સપાટ લિસ્ટમાં પ્રશ્ન + 4 વિકલ્પ, અને પછી તરત જવાબની લાઈન
+      const flatQ = items.length===5 && items.every(li=>!li.querySelector('ol,ul') && !OPT_RE.test(ownText(li)))
+        && ANS_LINE.test((el.nextElementSibling?.textContent||'').trim());
+      items.forEach((li,i)=>{
+        const t = ownText(li);
+        if(flatQ){ out.push(i ? 'ABCD'[i-1]+') '+t : 'Q. '+t); return; }
+        if(t) out.push(autoOpts ? 'ABCD'[i]+') '+t : (li.querySelector('ol,ul') && !Q_PREFIXED.test(t) && !Q_NUMBERED.test(t) ? 'Q. '+t : t));
+        Array.from(li.children).filter(c=>/^(OL|UL|TABLE)$/.test(c.tagName)).forEach(walk);
+      });
+    }else{
+      const t = ownText(el);
+      if(t) out.push(t);
+    }
+  }
+  Array.from(dom.body.children).forEach(walk);
+  return out.join('\n');
+}
+
+// PDF: ગુજરાતી શબ્દો વચ્ચે ખોટી space ના પડે એટલે ખરેખર અંતર હોય ત્યાં જ space મૂકીએ
+function pdfLinesFromItems(items){
+  items.sort((a,b)=> b.y-a.y || a.x-b.x);
+  const lines = [];
+  items.forEach(it=>{
+    const last = lines[lines.length-1];
+    if(last && Math.abs(it.y-last.y)<=3) last.items.push(it);
+    else lines.push({y:it.y, items:[it]});
+  });
+  return lines.map(l=>{
+    l.items.sort((a,b)=>a.x-b.x);
+    let s='', end=null;
+    l.items.forEach(it=>{
+      if(end!==null && it.x-end > it.h*0.15 && !/\s$/.test(s)) s+=' ';
+      s+=it.str; end=it.x+it.w;
+    });
+    return s.trim();
+  }).filter(Boolean).join('\n') + '\n';
+}
+
 async function extractTextFromFile(file){
   const ext = file.name.split('.').pop().toLowerCase();
   if(ext==='txt' || ext==='md'){ return await file.text(); }
   if(ext==='docx'){
     const buf = await file.arrayBuffer();
-    const result = await mammoth.extractRawText({arrayBuffer: buf});
-    return result.value;
+    const result = await mammoth.convertToHtml({arrayBuffer: buf});
+    return docxHtmlToText(result.value);
   }
   if(ext==='pdf'){
     const buf = await file.arrayBuffer();
     pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     const pdf = await pdfjsLib.getDocument({data: buf}).promise;
     let fullText='';
-    const linesFromItems = (items)=>{
-      items.sort((a,b)=> b.y-a.y || a.x-b.x);
-      let lines=[], curLine=[], curY=null;
-      const tol=3;
-      let out='';
-      items.forEach(it=>{
-        if(curY===null || Math.abs(it.y-curY)<=tol){ curLine.push(it); if(curY===null) curY=it.y; }
-        else{ lines.push(curLine); curLine=[it]; curY=it.y; }
-      });
-      if(curLine.length) lines.push(curLine);
-      lines.forEach(line=>{
-        line.sort((a,b)=>a.x-b.x);
-        out += line.map(i=>i.str).join(' ') + '\n';
-      });
-      return out;
-    };
     for(let p=1;p<=pdf.numPages;p++){
       const page = await pdf.getPage(p);
       const content = await page.getTextContent();
       const pageWidth = page.view[2]-page.view[0];
-      const items = content.items.map(i=>({str:i.str, x:i.transform[4], y:i.transform[5]})).filter(i=>i.str.trim());
-      if(items.length===0) continue;
-      const xs = items.map(i=>i.x).sort((a,b)=>a-b);
-      let bestGap=0, splitX=null;
-      for(let i=1;i<xs.length;i++){
-        const gap = xs[i]-xs[i-1];
-        const mid = (xs[i]+xs[i-1])/2;
-        if(mid > pageWidth*0.25 && mid < pageWidth*0.75 && gap > bestGap){ bestGap=gap; splitX=mid; }
-      }
-      const isTwoCol = splitX!==null && bestGap > pageWidth*0.07;
-      if(isTwoCol){
-        const left = items.filter(i=>i.x < splitX);
-        const right = items.filter(i=>i.x >= splitX);
-        fullText += linesFromItems(left) + '\n' + linesFromItems(right) + '\n';
-      }else{
-        fullText += linesFromItems(items) + '\n';
-      }
+      const items = content.items.filter(i=>i.str.length).map(i=>({str:i.str, x:i.transform[4], y:i.transform[5], w:i.width, h:Math.abs(i.transform[3])||10}))
+        .filter(i=>i.str.trim());
+      if(!items.length) continue;
+      // બે કૉલમ: પાનાની વચ્ચેથી લગભગ કોઈ લખાણ પસાર ના થાય અને બંને બાજુ પૂરતું લખાણ હોય
+      const mid = page.view[0] + pageWidth/2;
+      const left = items.filter(i=>i.x < mid-5), right = items.filter(i=>i.x >= mid-5);
+      const crossing = left.filter(i=>i.x+i.w > mid+5).length;
+      const rightStarts = right.filter(i=>i.x < mid+pageWidth*0.08).length;
+      const twoCol = crossing <= items.length*0.03 && left.length>items.length*0.25 && right.length>items.length*0.25 && rightStarts>=5;
+      fullText += twoCol ? pdfLinesFromItems(left)+pdfLinesFromItems(right) : pdfLinesFromItems(items);
     }
     return fullText;
   }
-  throw new Error('Unsupported file type');
-}
-
-function extractOptionsFromRemainder(remainderLines){
-  const optRe = /^\(?([A-Da-d1-4])[\.\):]\s*(.*)$/;
-  let markers = []; let questionLines = []; let sawFirstOption = false;
-  remainderLines.forEach(line=>{
-    const m = line.match(optRe);
-    if(m){ sawFirstOption = true; markers.push({key:m[1].toUpperCase(), text:m[2].trim()}); }
-    else if(!sawFirstOption){ questionLines.push(line); }
-    else if(markers.length){ markers[markers.length-1].text += ' ' + line.trim(); }
-  });
-  if(markers.length>=2){ return {question: questionLines.join(' ').trim(), options: markers.map(m=>m.text)}; }
-  const inlineIdx = remainderLines.findIndex(l=>/\(?[A-Da-d1-4][\.\):]/.test(l) && (l.match(/\(?[A-Da-d1-4][\.\):]/g)||[]).length>=3);
-  if(inlineIdx>=0){
-    const before = remainderLines.slice(0, inlineIdx).join(' ').trim();
-    const segs = remainderLines[inlineIdx].split(/\s*\(?[A-Da-d1-4][\.\):]\s*/).map(s=>s.trim()).filter(Boolean);
-    const optsOnly = segs.length>4 ? segs.slice(segs.length-4) : segs;
-    const leftover = segs.length>4 ? segs.slice(0,segs.length-4).join(' ') : '';
-    const after = remainderLines.slice(inlineIdx+1).join(' ').trim();
-    return {question: [before, leftover, after].filter(Boolean).join(' ').trim(), options: optsOnly};
-  }
-  return {question: remainderLines.join(' ').trim(), options: []};
-}
-
-function normalizeExamText(raw){
-  let text = raw.replace(/\r/g,'').replace(/\t/g,' ').replace(/[ ]{2,}/g,' ');
-  text = text.replace(/\n{3,}/g,'\n\n');
-  const ansRe = /(?:^|\n)[ \t]*(?:Ans(?:wer)?|Correct\s*Answer|સાચો\s*જવાબ|જવાબ)\s*[:\-]\s*\(?([A-Da-d1-4])\)?(?![^\n]*\?)[^\n]*/gim;
-  const matches = [...text.matchAll(ansRe)];
-  const questions = []; const failedRaw = [];
-  if(matches.length===0){ failedRaw.push(text.trim()); return {questions, failedRaw}; }
-  let cursor = 0;
-  matches.forEach((m)=>{
-    const blockText = text.slice(cursor, m.index).trim();
-    cursor = m.index + m[0].length;
-    let ansKey = m[1].toUpperCase();
-    const ansCorrect = /[1-4]/.test(ansKey) ? (parseInt(ansKey,10)-1) : (ansKey.charCodeAt(0)-65);
-    let cleaned = blockText.replace(/^.{0,80}[\d૦-૯]{1,5}\s*[\.\):]\s*(?=\S)/, '');
-    if(!cleaned.trim()) cleaned = blockText;
-    const lines = cleaned.split('\n').map(l=>l.trim()).filter(Boolean);
-    if(lines.length===0){ failedRaw.push(blockText); return; }
-    const {question, options} = extractOptionsFromRemainder(lines);
-    if(!question || options.filter(Boolean).length<2 || ansCorrect<0 || ansCorrect>3 || ansCorrect>=options.length){ failedRaw.push(blockText); return; }
-    while(options.length<4) options.push('');
-    questions.push({ id: uid(), text: question, options: options.slice(0,4), correct: ansCorrect, marks: 1 });
-  });
-  return {questions, failedRaw};
+  throw new Error('આ ફાઈલ પ્રકાર ચાલતો નથી — PDF, DOCX, TXT અથવા MD વાપરો.');
 }
 
 document.getElementById('importFileBtn').addEventListener('click', async ()=>{
@@ -1460,7 +1656,7 @@ document.getElementById('importFileBtn').addEventListener('click', async ()=>{
     progress.innerHTML = `<div class="notice warn">"${esc(file.name)}" માંથી ટેક્સ્ટ કાઢી રહ્યા છીએ...</div>`;
     try{
       const rawText = await extractTextFromFile(file);
-      const {questions, failedRaw} = normalizeExamText(rawText);
+      const {questions, failedRaw} = parseQuestionText(rawText);
       if(questions.length){
         progress.innerHTML = `<div class="notice warn">"${esc(bankName)}" નામની નવી બેંકમાં ${questions.length} પ્રશ્નો સેવ થઈ રહ્યા છે...</div>`;
         const ref = await db.collection('banks').add({ name: bankName, questionCount: 0, createdAt: FieldValue.serverTimestamp() });
@@ -1471,7 +1667,7 @@ document.getElementById('importFileBtn').addEventListener('click', async ()=>{
       }
       totalAdded += questions.length;
       failedRaw.forEach(b=>allFailed.push(`[${file.name}] ${b}`));
-      if(questions.length===0 && failedRaw.length===0){ fileErrors.push(`"${file.name}": કોઈ ટેક્સ્ટ મળ્યું નહીં (કદાચ સ્કેન કરેલી ઈમેજ PDF).`); }
+      if(!rawText.trim()){ fileErrors.push(`"${file.name}": કોઈ ટેક્સ્ટ મળ્યું નહીં (કદાચ સ્કેન કરેલી ઈમેજ PDF).`); }
     }catch(err){ fileErrors.push(`"${file.name}": ${err.message||String(err)}`); }
   }
   progress.innerHTML='';
