@@ -1343,7 +1343,7 @@ const ANS_KEYONLY = new RegExp('^[\\(\\[]?\\s*'+KEY+END, 'u');
 // વિકલ્પવાળી જ લાઈનમાં જવાબ લખ્યો હોય તો અલગ લાઈન કરવા
 const ANS_INLINE = new RegExp('(?<!સાચો|सही|Correct)\\s+(?=[\\(\\[]?'+ANS_WORD+'\\s*[:\\-–—=]+\\s*[\\(\\[]?'+KEY+END+')', 'giu');
 const EXPL_LINE = /^[^\p{L}\p{N}]*(?:explanation|solution|hint|સમજૂતી|સમજુતી|સ્પષ્ટતા|કારણ\s*:|व्याख्या)/iu;
-const HEADING_LINE = /^(?:(?:પ્રકરણ|એકમ|વિભાગ|ભાગ|chapter|unit|section|part|batch)\s*[-–:.]?\s*[\d૦-૯]+.*|=+|-{3,}|\*{3,}|_{3,})$/iu;
+const HEADING_LINE = /^(?:(?:પ્રકરણ|એકમ|વિભાગ|ભાગ|chapter|unit|section|part|batch)\s*[-–:.]?\s*[\d૦-૯]+.*|(?:વિભાગ|विभागः|विभाग|section|part)\s*[A-Z]\s*[:\-–—].*|=+|-{3,}|\*{3,}|_{3,})$/iu;
 const KEY_HEADING = /(answer\s*[- ]?key|answers\s*:?$|ઉત્તર\s*(?:કી|વહી|સૂચિ|ચાવી)|જવાબ\s*(?:કી|વહી|પત્રક|સૂચિ|ચાવી)|જવાબો\s*:?$|उत्तर\s*(?:कुंजी|माला))/iu;
 const KEY_PAIR = new RegExp('(?:Q\\.?\\s*|પ્ર\\.?\\s*)?([\\d૦-૯]{1,4})\\s*[\\.\\-–—:\\)=→]+\\s*[\\(\\[]?\\s*'+KEY+'\\s*[\\)\\]]?'+END, 'gu');
 const Q_PREFIXED = /^(?:(?:Question|Que|Q)(?![a-z])|પ્રશ્ન(?![\p{L}\p{M}])|પ્ર\.|प्रश्न(?![\p{L}\p{M}]))\s*[.\-:]?\s*([\d૦-૯]*)\s*[\.\):\-–]*\s*/iu;
@@ -1352,6 +1352,9 @@ const MARK_RE = /\s*(?:✓|✔️?|✅|\*)\s*$/u;
 
 // એક જ લાઈનમાં લખેલા "A) .. B) .. C) .. D) .." ને અલગ લાઈનમાં તોડો
 function splitInlineOptions(line){
+  // પહેલો "a)" Word ના list numbering માં ફેરવાઈ ગયો હોય: "પત્ર b) કવિતા c) એકાંકી d) ચિત્રપાઠ"
+  const lost = line.match(/^(.+?)\s+b\)\s*(.+?)\s+c\)\s*(.+?)\s+d\)\s*(.+)$/);
+  if(lost && !/(^|\s)a\)\s/i.test(line) && !/^\(a\)/i.test(line)) return ['a) '+lost[1], 'b) '+lost[2], 'c) '+lost[3], 'd) '+lost[4]];
   const re = new RegExp('(^|\\s)(\\(\\s*'+KEY+'\\s*\\)|'+KEY+'[\\)\\.])(?=\\s|[^\\d૦-૯\\s])', 'gu');
   const found = [];
   for(const m of line.matchAll(re)){
@@ -1457,6 +1460,8 @@ function parseQuestionText(raw){
     pending = []; keyMap = null;
   }
   function pairsOf(line){
+    // "વિભાગ A (1-50): 1-d, 2-c ..." — આગળનું મથાળું કાઢી નાખો
+    line = line.replace(/^[^:]{0,60}\(\s*[\d૦-૯]+\s*[-–]\s*[\d૦-૯]+\s*\)\s*:\s*/u,'');
     const found = [...line.matchAll(KEY_PAIR)];
     const rest = line.replace(KEY_PAIR,'').replace(/[\s,;|\/]+/g,'');
     return (found.length && !rest) ? found : null;
